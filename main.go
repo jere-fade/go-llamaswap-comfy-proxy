@@ -101,10 +101,10 @@ func isWebSocketUpgrade(r *http.Request) bool {
 		strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")
 }
 
-func (s *server) proxyWebSocket(w http.ResponseWriter, r *http.Request) {
-	backendAddr := s.target.Host
+func (s *server) proxyWebSocket(w http.ResponseWriter, r *http.Request, target *url.URL) {
+	backendAddr := target.Host
 	if !strings.Contains(backendAddr, ":") {
-		if s.target.Scheme == "https" {
+		if target.Scheme == "https" {
 			backendAddr += ":443"
 		} else {
 			backendAddr += ":80"
@@ -132,9 +132,15 @@ func (s *server) proxyWebSocket(w http.ResponseWriter, r *http.Request) {
 	defer clientConn.Close()
 
 	// Forward the upgrade request to the backend.
-	r.URL.Host = s.target.Host
-	r.URL.Scheme = s.target.Scheme
-	r.Host = s.target.Host
+	r.URL.Host = target.Host
+	r.URL.Scheme = target.Scheme
+	r.Host = target.Host
+	// ComfyUI's origin_only_middleware 403s when the Host and Origin domains
+	// disagree. The browser sends Origin: http://localhost:8189 while the
+	// tunnel dials 127.0.0.1:8188, so rewrite Origin to match the target.
+	// Authorization is also stripped: ComfyUI's websocket handler rejects it.
+	r.Header.Del("Authorization")
+	r.Header.Set("Origin", target.Scheme+"://"+target.Host)
 	if err := r.Write(backendConn); err != nil {
 		log.Printf("websocket: write upgrade request: %v", err)
 		return
@@ -259,8 +265,18 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// ComfyUI's frontend websocket (/ws, /wsapi) must tunnel straight to
+	// ComfyUI, bypassing llama-swap: its /upstream route wraps the response
+	// writer in a non-Hijacker recorder, so the upgrade would be rejected
+	// there (llama-swap #829). Tunneling directly also keeps the socket out of
+	// the swap scheduler entirely.
+	if strings.HasPrefix(r.URL.Path, "/ws") {
+		s.proxyWebSocket(w, r, s.comfyURL)
+		return
+	}
+
 	if isWebSocketUpgrade(r) {
-		s.proxyWebSocket(w, r)
+		s.proxyWebSocket(w, r, s.target)
 		return
 	}
 
